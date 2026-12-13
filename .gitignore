@@ -1,0 +1,9 @@
+# SwiftPM build output and the bundle created by build.sh
+.build/
+build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+DerivedData/
+
+# macOS
+.DS_Store
