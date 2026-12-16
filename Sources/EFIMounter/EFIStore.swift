@@ -9,6 +9,8 @@ final class EFIStore: ObservableObject {
     @Published var lastError: String?
     @Published private(set) var openCoreVersion: String?
 
+    @Published private(set) var scanError: String?
+    private var pendingRefresh = false
     private var watcher: DiskWatcher?
     private var refreshTask: Task<Void, Never>?
 
@@ -32,21 +34,31 @@ final class EFIStore: ObservableObject {
         refreshTask = Task {
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled else { return }
-            await load()
+            if isLoading || !busy.isEmpty {
+                pendingRefresh = true
+            } else {
+                await load()
+            }
         }
     }
 
-    func load() async {
+    private func load() async {
+        pendingRefresh = false
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            isLoading = false
+            if pendingRefresh { refresh() }
+        }
         do {
             let (list, version) = try await Task.detached {
                 (try DiskService.listEFIPartitions(), DiskService.openCoreVersion())
             }.value
-            partitions = list
+            scanError = list.warnings.isEmpty ? nil : list.warnings.joined(separator: "\n")
+            partitions = list.partitions
             openCoreVersion = version
         } catch {
-            lastError = error.localizedDescription
+            scanError = error.localizedDescription
+            partitions = []
         }
     }
 
@@ -57,25 +69,49 @@ final class EFIStore: ObservableObject {
     }
 
     func mount(_ partition: EFIPartition) {
-        let id = partition.id
-        Task {
-            guard await perform(id, { try DiskService.mount(id) }) else { return }
-            if openAfterMount, let mp = partitions.first(where: { $0.id == id })?.mountPoint {
-                open(mp)
-            }
-        }
+        run([partition], mounting: true)
     }
 
     func unmount(_ partition: EFIPartition, force: Bool = false) {
-        let id = partition.id
-        Task { await perform(id, { try DiskService.unmount(id, force: force) }) }
+        run([partition], force: force)
     }
 
     func unmountAll() {
-        let ids = partitions.filter(\.isMounted).map(\.id)
+        run(partitions.filter(\.isMounted))
+    }
+
+    private func run(_ targets: [EFIPartition], mounting: Bool = false, force: Bool = false) {
+        guard !isLoading, busy.isEmpty, !targets.isEmpty else { return }
+        busy = Set(targets.map(\.id))
+        lastError = nil
         Task {
-            for id in ids {
-                await perform(id, { try DiskService.unmount(id) })
+            defer { busy.removeAll() }
+            var failures: [String] = []
+            for target in targets {
+                do {
+                    try await Task.detached {
+                        if mounting {
+                            try DiskService.mount(target)
+                        } else {
+                            try DiskService.unmount(target, force: force)
+                        }
+                    }.value
+                } catch DiskError.cancelled {
+                    lastError = failures.isEmpty ? nil : failures.joined(separator: "\n")
+                    await load()
+                    return
+                } catch {
+                    failures.append("\(target.id): \(error.localizedDescription)")
+                }
+            }
+            if !failures.isEmpty { lastError = failures.joined(separator: "\n") }
+            await load()
+            if mounting, failures.isEmpty, openAfterMount,
+               let target = targets.first,
+               let mp = partitions.first(where: {
+                   $0.id == target.id && $0.partitionUUID == target.partitionUUID
+               })?.mountPoint {
+                open(mp)
             }
         }
     }
@@ -87,23 +123,5 @@ final class EFIStore: ObservableObject {
     func copyIdentifier(_ partition: EFIPartition) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(partition.id, forType: .string)
-    }
-
-    @discardableResult
-    private func perform(_ id: String, _ operation: @escaping @Sendable () throws -> Void) async -> Bool {
-        busy.insert(id)
-        defer { busy.remove(id) }
-        do {
-            try await Task.detached { try operation() }.value
-            lastError = nil
-            await load()
-            return true
-        } catch DiskError.cancelled {
-            return false
-        } catch {
-            lastError = "\(id): \(error.localizedDescription)"
-            await load()
-            return false
-        }
     }
 }

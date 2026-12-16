@@ -21,7 +21,7 @@ struct ContentView: View {
                 .help(tr(.refresh))
             }
 
-            if store.partitions.isEmpty {
+            if store.partitions.isEmpty && store.scanError == nil {
                 Text(store.isLoading ? tr(.searching) : tr(.noneFound))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -32,7 +32,7 @@ struct ContentView: View {
                 }
             }
 
-            if let error = store.lastError {
+            if let error = store.lastError ?? store.scanError {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -42,8 +42,9 @@ struct ContentView: View {
             Divider()
 
             Toggle(tr(.openAfterMount), isOn: $openAfterMount)
-            Toggle(tr(.launchAtLogin), isOn: $launchAtLogin)
-                .onChange(of: launchAtLogin) { enabled in
+            Toggle(tr(.launchAtLogin), isOn: Binding(
+                get: { launchAtLogin },
+                set: { enabled in
                     do {
                         if enabled {
                             try SMAppService.mainApp.register()
@@ -52,9 +53,11 @@ struct ContentView: View {
                         }
                     } catch {
                         store.lastError = tr(.launchAtLoginError, error.localizedDescription)
-                        launchAtLogin = SMAppService.mainApp.status == .enabled
                     }
+                    launchAtLogin = SMAppService.mainApp.status == .enabled
                 }
+            ))
+            .onAppear { launchAtLogin = SMAppService.mainApp.status == .enabled }
 
             Picker(tr(.language), selection: $language) {
                 ForEach(AppLanguage.allCases) { lang in
@@ -72,7 +75,7 @@ struct ContentView: View {
                 }
                 Spacer()
                 Button(tr(.unmountAll)) { store.unmountAll() }
-                    .disabled(!store.hasMounted)
+                    .disabled(!store.hasMounted || store.isLoading || !store.busy.isEmpty)
                 Button(tr(.quit)) { NSApp.terminate(nil) }
             }
             .controlSize(.small)
@@ -137,6 +140,7 @@ struct PartitionRow: View {
                     store.toggle(partition)
                 }
                 .controlSize(.small)
+                .disabled(store.isLoading || !store.busy.isEmpty)
             }
         }
         .padding(8)
@@ -145,6 +149,7 @@ struct PartitionRow: View {
             Button(tr(.copyIdentifier, partition.id)) { store.copyIdentifier(partition) }
             if partition.isMounted {
                 Button(tr(.forceUnmount)) { store.unmount(partition, force: true) }
+                    .disabled(store.isLoading || !store.busy.isEmpty)
             }
         }
     }

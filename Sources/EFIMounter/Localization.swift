@@ -44,6 +44,7 @@ enum L10nKey {
     case boot, bootHelp, openInFinder, mount, unmount
     case copyIdentifier, forceUnmount, notMounted
     case invalidIdentifier, commandFailed, cancelled
+    case readTimeout, diskChanged, invalidList
     case mountPrompt, unmountPrompt
 }
 
@@ -146,6 +147,19 @@ private let translations: [L10nKey: [AppLanguage: String]] = [
     .cancelled: [
         .en: "Operation cancelled.", .it: "Operazione annullata.", .es: "Operación cancelada.",
         .fr: "Opération annulée.", .de: "Vorgang abgebrochen.", .pt: "Operação cancelada.",
+    ],
+    .readTimeout: [
+        .en: "Read timed out (%@).", .it: "Tempo di lettura scaduto (%@).", .es: "Tiempo de lectura agotado (%@).",
+        .fr: "Délai de lecture dépassé (%@).", .de: "Zeitüberschreitung beim Lesen (%@).", .pt: "Tempo de leitura esgotado (%@).",
+    ],
+    .diskChanged: [
+        .en: "Cannot verify EFI %@. Refresh the list.", .it: "Impossibile verificare la EFI %@. Aggiorna l’elenco.",
+        .es: "No se puede verificar la EFI %@. Actualiza la lista.", .fr: "EFI %@ non vérifiable. Actualisez la liste.",
+        .de: "EFI %@ nicht überprüfbar. Liste aktualisieren.", .pt: "Não foi possível verificar a EFI %@. Atualize a lista.",
+    ],
+    .invalidList: [
+        .en: "Invalid disk list.", .it: "Elenco dischi non valido.", .es: "Lista de discos no válida.",
+        .fr: "Liste de disques invalide.", .de: "Ungültige Festplattenliste.", .pt: "Lista de discos inválida.",
     ],
     .mountPrompt: [
         .en: "EFI Mounter wants to mount the EFI partition %@.",

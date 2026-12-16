@@ -8,6 +8,7 @@ let package = Package(
         .executableTarget(
             name: "EFIMounter",
             path: "Sources/EFIMounter"
-        )
+        ),
+        .testTarget(name: "EFIMounterTests", dependencies: ["EFIMounter"])
     ]
 )

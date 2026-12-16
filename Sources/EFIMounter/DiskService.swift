@@ -19,10 +19,25 @@ enum DiskError: LocalizedError {
 
 // MARK: - Command execution
 
+// The group publishes the reader's single write before result() accesses it.
+private final class PipeReader: @unchecked Sendable {
+    private let group = DispatchGroup()
+    private var data = Data()
+
+    init(_ handle: FileHandle) {
+        DispatchQueue.global().async(group: group) { self.data = handle.readDataToEndOfFile() }
+    }
+
+    func result() -> Data {
+        group.wait()
+        return data
+    }
+}
+
 enum Shell {
     /// Runs a program and returns its stdout. Throws if the exit status is non-zero.
     @discardableResult
-    static func run(_ path: String, _ args: [String]) throws -> Data {
+    static func run(_ path: String, _ args: [String], timeout: TimeInterval? = nil) throws -> Data {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = args
@@ -31,9 +46,18 @@ enum Shell {
         process.standardOutput = out
         process.standardError = err
 
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
         try process.run()
-        let outData = out.fileHandleForReading.readDataToEndOfFile()
-        let errData = err.fileHandleForReading.readDataToEndOfFile()
+        // Drain both pipes concurrently so a full stderr cannot block stdout EOF.
+        let output = PipeReader(out.fileHandleForReading)
+        let errors = PipeReader(err.fileHandleForReading)
+        if let timeout, finished.wait(timeout: .now() + timeout) == .timedOut {
+            if process.isRunning { process.terminate() }
+            throw DiskError.commandFailed(tr(.readTimeout, args.last ?? path))
+        }
+        let errData = errors.result()
+        let outData = output.result()
         process.waitUntilExit()
 
         guard process.terminationStatus == 0 else {
@@ -56,7 +80,7 @@ enum Shell {
         let script = "do shell script \"\(command)\" with prompt \"\(safePrompt)\" with administrator privileges"
         do {
             try run("/usr/bin/osascript", ["-e", script])
-        } catch DiskError.commandFailed(let message) where message.contains("-128") {
+        } catch DiskError.commandFailed(let message) where message.hasSuffix("(-128)") {
             throw DiskError.cancelled
         }
     }
@@ -71,11 +95,17 @@ enum DiskService {
 
     // Listing
 
-    static func listEFIPartitions() throws -> [EFIPartition] {
+    static func listEFIPartitions() throws -> (partitions: [EFIPartition], warnings: [String]) {
         let root = try plist(["list", "-plist"])
-        guard let disks = root["AllDisksAndPartitions"] as? [[String: Any]] else { return [] }
+        return try parse(root, bootUUID: bootPartitionUUID()) { try plist(["info", "-plist", $0]) }
+    }
 
-        let bootUUID = bootPartitionUUID()
+    static func parse(_ root: [String: Any], bootUUID: String?,
+                      readInfo: (String) throws -> [String: Any]) throws -> (partitions: [EFIPartition], warnings: [String]) {
+        guard let disks = root["AllDisksAndPartitions"] as? [[String: Any]] else { throw DiskError.commandFailed(tr(.invalidList)) }
+
+        var warnings: [String] = []
+        var seen = Set<String>()
         var result: [EFIPartition] = []
 
         for disk in disks {
@@ -85,13 +115,22 @@ enum DiskService {
             let efiParts = parts.filter { isEFI($0["Content"] as? String) }
             guard !efiParts.isEmpty else { continue }
 
-            let diskInfo = (try? plist(["info", "-plist", diskID])) ?? [:]
+            let diskInfo = (try? readInfo(diskID)) ?? [:]
             let mediaName = (diskInfo["MediaName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? diskID
             let isInternal = diskInfo["Internal"] as? Bool ?? true
 
             for part in efiParts {
                 guard let id = part["DeviceIdentifier"] as? String else { continue }
-                let info = (try? plist(["info", "-plist", id])) ?? [:]
+                try validate(id)
+                guard seen.insert(id).inserted else { throw DiskError.commandFailed(tr(.invalidList)) }
+                let info: [String: Any]
+                do {
+                    info = try readInfo(id)
+                    try verify(id, expectedUUID: part["DiskUUID"] as? String, info: info)
+                } catch {
+                    warnings.append("\(id): \(error.localizedDescription)")
+                    continue
+                }
                 let mountPoint = (info["MountPoint"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 let uuid = ((info["DiskUUID"] as? String) ?? (part["DiskUUID"] as? String))?.uppercased()
                 let size = (part["Size"] as? NSNumber)?.int64Value ?? 0
@@ -109,30 +148,32 @@ enum DiskService {
             }
         }
 
-        return result.sorted {
+        result.sort {
             if $0.isBootEFI != $1.isBootEFI { return $0.isBootEFI }
             if $0.isInternal != $1.isInternal { return $0.isInternal }
             return $0.id.localizedStandardCompare($1.id) == .orderedAscending
         }
+        return (result, warnings)
     }
 
     // Mount / Unmount
 
-    static func mount(_ id: String) throws {
-        try validate(id)
+    static func mount(_ partition: EFIPartition) throws {
+        let id = try checkedID(partition)
         try Shell.runPrivileged(
             "\(diskutil) mount \(id)",
             prompt: tr(.mountPrompt, id)
         )
     }
 
-    static func unmount(_ id: String, force: Bool = false) throws {
-        try validate(id)
+    static func unmount(_ partition: EFIPartition, force: Bool = false) throws {
+        let id = try checkedID(partition)
         let args = force ? ["unmount", "force", id] : ["unmount", id]
         do {
             // Try without privileges first: this often works and avoids a password prompt.
             try Shell.run(diskutil, args)
         } catch DiskError.commandFailed {
+            _ = try checkedID(partition)
             try Shell.runPrivileged(
                 ([diskutil] + args).joined(separator: " "),
                 prompt: tr(.unmountPrompt, id)
@@ -156,8 +197,25 @@ enum DiskService {
 
     // Helpers
 
-    private static func validate(_ id: String) throws {
-        guard id.range(of: #"^disk[0-9]+s[0-9]+$"#, options: .regularExpression) != nil else {
+    private static func checkedID(_ partition: EFIPartition) throws -> String {
+        let id = partition.id
+        try validate(id)
+        guard let uuid = partition.partitionUUID, UUID(uuidString: uuid) != nil else {
+            throw DiskError.commandFailed(tr(.diskChanged, id))
+        }
+        try verify(id, expectedUUID: uuid, info: plist(["info", "-plist", id]))
+        return id
+    }
+
+    static func verify(_ id: String, expectedUUID: String?, info: [String: Any]) throws {
+        guard info["DeviceIdentifier"] as? String == id,
+              isEFI(info["Content"] as? String),
+              expectedUUID == nil || expectedUUID?.uppercased() == (info["DiskUUID"] as? String)?.uppercased()
+        else { throw DiskError.commandFailed(tr(.diskChanged, id)) }
+    }
+
+    static func validate(_ id: String) throws {
+        guard id.range(of: #"^disk[0-9]+s[0-9]+\z"#, options: .regularExpression) != nil else {
             throw DiskError.invalidIdentifier(id)
         }
     }
@@ -168,13 +226,13 @@ enum DiskService {
     }
 
     private static func plist(_ args: [String]) throws -> [String: Any] {
-        let data = try Shell.run(diskutil, args)
+        let data = try Shell.run(diskutil, args, timeout: 5)
         let object = try PropertyListSerialization.propertyList(from: data, format: nil)
         return object as? [String: Any] ?? [:]
     }
 
     private static func nvram(_ key: String) -> String? {
-        guard let data = try? Shell.run("/usr/sbin/nvram", [key]),
+        guard let data = try? Shell.run("/usr/sbin/nvram", [key], timeout: 3),
               let text = String(data: data, encoding: .utf8),
               let tab = text.firstIndex(of: "\t") else { return nil }
         let value = text[text.index(after: tab)...]
